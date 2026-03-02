@@ -1,4 +1,5 @@
-from fastapi import FastAPI, HTTPException, status
+from datetime import datetime, timezone
+from fastapi import FastAPI, HTTPException, Query, status
 from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel, Field
 from bson import ObjectId
@@ -20,17 +21,25 @@ class NoteCreate(BaseModel):
     id: Optional[str] = Field(None, min_length=1, max_length=100)
     title: str = Field(..., min_length=1, max_length=200)
     content: str = Field(..., min_length=1)
+    tags: list[str] = Field(default_factory=list)
+    pinned: bool = False
 
 
 class NoteUpdate(BaseModel):
     title: Optional[str] = Field(None, min_length=1, max_length=200)
     content: Optional[str] = Field(None, min_length=1)
+    tags: Optional[list[str]] = None
+    pinned: Optional[bool] = None
 
 
 class NoteResponse(BaseModel):
     id: str
     title: str
     content: str
+    tags: list[str]
+    pinned: bool
+    created_at: str
+    updated_at: str
 
 
 def serialize_note(note: dict) -> NoteResponse:
@@ -38,6 +47,10 @@ def serialize_note(note: dict) -> NoteResponse:
         id=str(note["_id"]),
         title=note["title"],
         content=note["content"],
+        tags=note.get("tags", []),
+        pinned=note.get("pinned", False),
+        created_at=note.get("created_at", ""),
+        updated_at=note.get("updated_at", ""),
     )
 
 
@@ -49,6 +62,17 @@ def build_id_query(note_id: str) -> dict:
     if ObjectId.is_valid(clean_id):
         return {"$or": [{"_id": clean_id}, {"_id": ObjectId(clean_id)}]}
     return {"_id": clean_id}
+
+
+def clean_tags(tags: list[str]) -> list[str]:
+    cleaned = []
+    seen = set()
+    for tag in tags:
+        value = tag.strip().lower()
+        if value and value not in seen:
+            cleaned.append(value)
+            seen.add(value)
+    return cleaned
 
 
 @app.on_event("startup")
@@ -71,10 +95,15 @@ async def health() -> dict:
 
 @app.post("/notes", response_model=NoteResponse, status_code=status.HTTP_201_CREATED)
 async def create_note(payload: NoteCreate) -> NoteResponse:
+    now = datetime.now(timezone.utc).isoformat()
     document = {
         "_id": payload.id.strip() if payload.id else str(ObjectId()),
         "title": payload.title,
         "content": payload.content,
+        "tags": clean_tags(payload.tags),
+        "pinned": payload.pinned,
+        "created_at": now,
+        "updated_at": now,
     }
     try:
         await collection.insert_one(document)
@@ -86,12 +115,35 @@ async def create_note(payload: NoteCreate) -> NoteResponse:
 
 
 @app.get("/notes", response_model=list[NoteResponse])
-async def list_notes() -> list[NoteResponse]:
+async def list_notes(
+    search: Optional[str] = Query(None),
+    pinned: Optional[bool] = Query(None),
+    tag: Optional[str] = Query(None),
+) -> list[NoteResponse]:
+    query = {}
+    if search and search.strip():
+        pattern = search.strip()
+        query["$or"] = [
+            {"title": {"$regex": pattern, "$options": "i"}},
+            {"content": {"$regex": pattern, "$options": "i"}},
+        ]
+    if pinned is not None:
+        query["pinned"] = pinned
+    if tag and tag.strip():
+        query["tags"] = tag.strip().lower()
+
     notes = []
-    cursor = collection.find().sort("_id", -1)
+    cursor = collection.find(query).sort([("pinned", -1), ("updated_at", -1)])
     async for note in cursor:
         notes.append(serialize_note(note))
     return notes
+
+
+@app.get("/notes/stats")
+async def notes_stats() -> dict:
+    total = await collection.count_documents({})
+    pinned = await collection.count_documents({"pinned": True})
+    return {"total": total, "pinned": pinned}
 
 
 @app.get("/notes/{note_id}", response_model=NoteResponse)
@@ -108,6 +160,9 @@ async def update_note(note_id: str, payload: NoteUpdate) -> NoteResponse:
 
     if not update_fields:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No fields to update")
+    if "tags" in update_fields:
+        update_fields["tags"] = clean_tags(update_fields["tags"])
+    update_fields["updated_at"] = datetime.now(timezone.utc).isoformat()
 
     result = await collection.update_one(build_id_query(note_id), {"$set": update_fields})
     if result.matched_count == 0:
