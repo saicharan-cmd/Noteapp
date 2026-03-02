@@ -1,0 +1,38 @@
+services:
+  mongo:
+    image: mongo:7
+    container_name: notes_mongo
+    restart: always
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongo_data:/data/db
+
+  backend:
+    build:
+      context: ./backend
+    container_name: notes_backend
+    restart: always
+    environment:
+      MONGO_URI: mongodb://mongo:27017
+      DB_NAME: notes_db
+      COLLECTION_NAME: notes
+    ports:
+      - "8000:8000"
+    depends_on:
+      - mongo
+
+  frontend:
+    build:
+      context: ./frontend
+    container_name: notes_frontend
+    restart: always
+    environment:
+      API_BASE_URL: http://backend:8000
+    ports:
+      - "8501:8501"
+    depends_on:
+      - backend
+
+volumes:
+  mongo_data:
